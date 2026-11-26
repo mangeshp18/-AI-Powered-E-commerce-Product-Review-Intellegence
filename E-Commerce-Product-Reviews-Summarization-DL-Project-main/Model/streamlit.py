@@ -1,26 +1,55 @@
-import streamlit as st
-from transformers import BartForConditionalGeneration, BartTokenizer
-import torch
+
+import html
 import random
 from pathlib import Path
-import time
 
-# Import your existing modules
-from prediction_reviews_cleaning import clean_text, preprocess_reviews
+import streamlit as st
+import torch
+from transformers import BartForConditionalGeneration, BartTokenizer
+
+from prediction_reviews_cleaning import preprocess_reviews
 from scrapping import scrape_review
 
-# Set page configuration
+
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
+
 st.set_page_config(
     page_title="Product Review Summarizer",
     page_icon="🛍️",
     layout="wide",
-    initial_sidebar_state="expanded"
-
+    initial_sidebar_state="expanded",
 )
 
-# Custom CSS for better styling
-st.markdown("""
-<style>
+
+# --------------------------------------------------
+# MODEL PATH
+# --------------------------------------------------
+
+# The trained model folder must be beside this file.
+# Expected structure:
+#
+# Model/
+#   streamlit.py
+#   tuned_model_files/
+#       config.json
+#       pytorch_model.bin OR model.safetensors
+#       tokenizer files...
+#
+# If your actual model folder has another name,
+# change "tuned_model_files" below to that folder name.
+
+MODEL_DIR = Path(__file__).resolve().parent / "tuned_model_files"
+
+
+# --------------------------------------------------
+# CUSTOM CSS
+# --------------------------------------------------
+
+st.markdown(
+    """
+    <style>
     .main-header {
         font-size: 2.5rem;
         color: #1f77b4;
@@ -28,28 +57,25 @@ st.markdown("""
         margin-bottom: 2rem;
         font-weight: bold;
     }
+
     .product-card {
-        background-color: #f8f9fa;
         padding: 1.5rem;
         border-radius: 10px;
-        border-left: 4px solid #1f77b4;
         margin: 1rem 0;
-    }
-    .summary-card {
-        background-color: #e8f4fd;
-        padding: 1.5rem;
-        border-radius: 10px;
-        border-left: 4px solid #28a745;
-        margin: 1rem 0;
-    }
-    .metric-card {
-        background-color: #fff3cd;
-        padding: 1rem;
-        border-radius: 8px;
-        border: 1px solid #ffeaa7;
         text-align: center;
-        margin: 0.5rem;
+        background-color: #111827;
+        color: white;
     }
+
+    .summary-card {
+        padding: 1.5rem;
+        border-radius: 10px;
+        margin: 1rem 0;
+        background-color: #111827;
+        color: white;
+        line-height: 1.7;
+    }
+
     .stButton > button {
         width: 100%;
         background-color: #1f77b4;
@@ -60,294 +86,512 @@ st.markdown("""
         font-size: 1.1rem;
         font-weight: bold;
     }
-</style>
-""", unsafe_allow_html=True)
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-# Initialize session state
-if 'model_loaded' not in st.session_state:
+
+# --------------------------------------------------
+# SESSION STATE
+# --------------------------------------------------
+
+if "model_loaded" not in st.session_state:
     st.session_state.model_loaded = False
-if 'model' not in st.session_state:
+
+if "model" not in st.session_state:
     st.session_state.model = None
-if 'tokenizer' not in st.session_state:
+
+if "tokenizer" not in st.session_state:
     st.session_state.tokenizer = None
+
+if "device" not in st.session_state:
+    st.session_state.device = None
+
+
+# --------------------------------------------------
+# LOAD MODEL
+# --------------------------------------------------
 
 @st.cache_resource
 def load_model():
-    """Load the fine-tuned BART model and tokenizer"""
+    """Load the fine-tuned BART model and tokenizer."""
+
     try:
-        model_dir = "./tuned_model_files"
-        tokenizer = BartTokenizer.from_pretrained(model_dir)
-        model = BartForConditionalGeneration.from_pretrained(model_dir)
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        if not MODEL_DIR.exists():
+            st.error(
+                f"Model folder not found: {MODEL_DIR}"
+            )
+            st.info(
+                "Upload the trained model folder named "
+                "'tuned_model_files' beside streamlit.py."
+            )
+            return None, None, None
+
+        config_file = MODEL_DIR / "config.json"
+
+        if not config_file.exists():
+            st.error(
+                "config.json was not found inside the model folder."
+            )
+            st.info(
+                "Please upload the complete trained model "
+                "and tokenizer files."
+            )
+            return None, None, None
+
+        tokenizer = BartTokenizer.from_pretrained(
+            str(MODEL_DIR),
+            local_files_only=True,
+        )
+
+        model = BartForConditionalGeneration.from_pretrained(
+            str(MODEL_DIR),
+            local_files_only=True,
+        )
+
+        device = torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+
         model.to(device)
+        model.eval()
+
         return model, tokenizer, device
-    except Exception as e:
-        st.error(f"Error loading model: {str(e)}")
+
+    except Exception as error:
+        st.error(f"Error loading model: {error}")
         return None, None, None
 
-def block_reviews(reviews, tokenizer, max_words=900):
-    """Chunk reviews into manageable blocks"""
+
+# --------------------------------------------------
+# SPLIT REVIEWS INTO CHUNKS
+# --------------------------------------------------
+
+def block_reviews(reviews, tokenizer, max_tokens=900):
+    """Divide reviews into token-sized blocks."""
+
     chunks = []
     current_chunk = []
-    current_word_count = 0
+    current_token_count = 0
 
     for review in reviews:
-        review_word_count = len(tokenizer.encode(review.split(), add_special_tokens=False))
 
-        if current_word_count + review_word_count > max_words:
+        if not review or not review.strip():
+            continue
+
+        review_token_count = len(
+            tokenizer.encode(
+                review,
+                add_special_tokens=False,
+            )
+        )
+
+        if (
+            current_chunk
+            and current_token_count + review_token_count
+            > max_tokens
+        ):
             chunks.append(" ".join(current_chunk))
+
             current_chunk = [review]
-            current_word_count = review_word_count
+            current_token_count = review_token_count
+
         else:
             current_chunk.append(review)
-            current_word_count += review_word_count
+            current_token_count += review_token_count
 
     if current_chunk:
         chunks.append(" ".join(current_chunk))
 
     return chunks
 
-def chunk_and_summarize(combined_reviews, model, tokenizer, device):
-    """Generate summaries from chunked reviews"""
-    summaries = []   
+
+# --------------------------------------------------
+# GENERATE SUMMARY
+# --------------------------------------------------
+
+def chunk_and_summarize(
+    combined_reviews,
+    model,
+    tokenizer,
+    device,
+):
+    """Generate a summary from review chunks."""
+
+    if not combined_reviews:
+        return "No valid reviews were available to summarize."
+
+    summaries = []
+
     random.shuffle(combined_reviews)
-    
+
     progress_bar = st.progress(0)
     status_text = st.empty()
-    
-    for i, batch in enumerate(combined_reviews):
-        status_text.text(f"Processing chunk {i+1} of {len(combined_reviews)}...")
-        progress_bar.progress((i + 1) / len(combined_reviews))
-        
-        inputs = tokenizer(batch, return_tensors="pt", max_length=1024, truncation=True, padding=True)
-        inputs = {key: val.to(device) for key, val in inputs.items()}
-        
-        with torch.no_grad():
-            summary_ids = model.generate(
-                input_ids=inputs['input_ids'],
-                attention_mask=inputs['attention_mask'], 
-                max_new_tokens=150, 
-                min_length=70, 
-                length_penalty=1.0, 
-                num_beams=6,
-                eos_token_id=tokenizer.eos_token_id,
-                early_stopping=True
-            )
-        
-        summary = tokenizer.decode(summary_ids[0], skip_special_tokens=True)
-        summaries.append(summary)
-    
-    # Combine and summarize again if needed
-    combined_summary = " ".join(summaries)
-    
-    if len(combined_summary.split()) > 250:
-        status_text.text("Generating final summary...")
-        final_inputs = tokenizer(combined_summary, return_tensors="pt", max_length=1024, truncation=True, padding=True)
-        final_inputs = {key: val.to(device) for key, val in final_inputs.items()}
+
+    for index, batch in enumerate(combined_reviews):
+
+        status_text.text(
+            f"Processing chunk {index + 1} "
+            f"of {len(combined_reviews)}..."
+        )
+
+        progress_bar.progress(
+            (index + 1) / len(combined_reviews)
+        )
+
+        inputs = tokenizer(
+            batch,
+            return_tensors="pt",
+            max_length=1024,
+            truncation=True,
+            padding=True,
+        )
+
+        inputs = {
+            key: value.to(device)
+            for key, value in inputs.items()
+        }
 
         with torch.no_grad():
-            final_summary = model.generate(
-                input_ids=final_inputs['input_ids'],
-                attention_mask=final_inputs['attention_mask'], 
-                max_new_tokens=250, 
-                min_length=100,
-                length_penalty=1.5, 
-                num_beams=7,
+
+            summary_ids = model.generate(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                max_new_tokens=150,
+                min_length=40,
+                length_penalty=1.0,
+                num_beams=4,
                 eos_token_id=tokenizer.eos_token_id,
-                early_stopping=True
+                early_stopping=True,
             )
-        
-        final_result = tokenizer.decode(final_summary[0], skip_special_tokens=True)
+
+        summary = tokenizer.decode(
+            summary_ids[0],
+            skip_special_tokens=True,
+        )
+
+        summaries.append(summary)
+
+    combined_summary = " ".join(summaries)
+
+    # Summarize the combined summaries if they are long.
+    if len(combined_summary.split()) > 250:
+
+        status_text.text(
+            "Generating final summary..."
+        )
+
+        final_inputs = tokenizer(
+            combined_summary,
+            return_tensors="pt",
+            max_length=1024,
+            truncation=True,
+            padding=True,
+        )
+
+        final_inputs = {
+            key: value.to(device)
+            for key, value in final_inputs.items()
+        }
+
+        with torch.no_grad():
+
+            final_summary_ids = model.generate(
+                input_ids=final_inputs["input_ids"],
+                attention_mask=final_inputs["attention_mask"],
+                max_new_tokens=200,
+                min_length=50,
+                length_penalty=1.2,
+                num_beams=4,
+                eos_token_id=tokenizer.eos_token_id,
+                early_stopping=True,
+            )
+
+        final_result = tokenizer.decode(
+            final_summary_ids[0],
+            skip_special_tokens=True,
+        )
+
     else:
         final_result = combined_summary
-    
+
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    
+
     progress_bar.empty()
     status_text.empty()
-    
+
     return final_result
 
-# Main app
+
+# --------------------------------------------------
+# MAIN APPLICATION
+# --------------------------------------------------
+
 def main():
-    # Header
-    st.markdown('<h1 class="main-header">🛍️ Product Review Summarizer</h1>', unsafe_allow_html=True)
-    
+
+    st.markdown(
+        '<h1 class="main-header">'
+        '🛍️ Product Review Summarizer'
+        '</h1>',
+        unsafe_allow_html=True,
+    )
+
     # Sidebar
     with st.sidebar:
+
         st.header("📊 App Information")
-        st.info("Get real-time, AI generated reviews' summary for any product on Flikart🛒 powered fine-tuned BART model on primary data scrapped using selenium from the same Flipkart.")
-        
+
+        st.info(
+            "Get an AI-generated summary of product "
+            "reviews from Flipkart using a fine-tuned "
+            "BART model."
+        )
+
         st.header("⚙️ Model Status")
+
         if not st.session_state.model_loaded:
+
             if st.button("🔄 Load Model"):
-                with st.spinner("Loading model..."):
+
+                with st.spinner(
+                    "Loading trained BART model..."
+                ):
+
                     model, tokenizer, device = load_model()
+
                     if model is not None:
+
                         st.session_state.model = model
                         st.session_state.tokenizer = tokenizer
                         st.session_state.device = device
                         st.session_state.model_loaded = True
-                        st.success("✅ Model loaded successfully!")
+
+                        st.success(
+                            "Model loaded successfully!"
+                        )
+
                         st.rerun()
+
                     else:
-                        st.error("❌ Failed to load model")
+                        st.error("Failed to load model.")
+
         else:
-            st.success("✅ Model is loaded and ready!")
-    
-    # Main content
+            st.success(
+                "Model is loaded and ready!"
+            )
+
+    # Main input area
     col1, col2, col3 = st.columns([1, 2, 1])
-    
+
     with col2:
+
         st.markdown("### Enter Product Name")
+
         product_query = st.text_input(
-            "",
-            placeholder="e.g., iPhone 15, Samsung Galaxy S24...",
-            help="Enter product name you want to analyze reviews for"
+            "Product name",
+            placeholder=(
+                "e.g., iPhone 15, Samsung Galaxy S24"
+            ),
+            label_visibility="collapsed",
         )
-        
-        analyze_button = st.button("🔍 Analyze Reviews", disabled=not st.session_state.model_loaded)
-    
-    if analyze_button and product_query:
-        if not st.session_state.model_loaded:
-            st.error("Please load the model first from the sidebar!")
+
+        analyze_button = st.button(
+            "🔍 Analyze Reviews",
+            disabled=not st.session_state.model_loaded,
+        )
+
+    # Analyze button
+    if analyze_button:
+
+        if not product_query.strip():
+
+            st.warning(
+                "Please enter a product name."
+            )
             return
-            
+
         try:
+
             # Step 1: Scrape reviews
-            with st.spinner("🔍 Scraping reviews..."):
-                scrapped_data = scrape_review(product_query)
-            
-            # if not scrapped_data or not scrapped_data.get("reviews"):
-            #     st.error("No reviews found for this product. Please try a different product name.")
-            #     return
+            with st.spinner(
+                "🔍 Scraping reviews from Flipkart..."
+            ):
+
+                scrapped_data = scrape_review(
+                    product_query.strip()
+                )
+
             if not scrapped_data:
-                st.error("Scraping failed. Check logs or try again.")
+
+                st.error(
+                    "Review scraping failed. "
+                    "Please try another product."
+                )
                 return
-            
-            # Step 2: Clean and preprocess
-            with st.spinner("🧹 Cleaning and preprocessing reviews..."):
-                cleaned_data = preprocess_reviews(scrapped_data)
-            
-            # Extract cleaned reviews
+
+            # Step 2: Clean reviews
+            with st.spinner(
+                "🧹 Cleaning and preprocessing reviews..."
+            ):
+
+                cleaned_data = preprocess_reviews(
+                    scrapped_data
+                )
+
             cleaned_reviews = [
-                review.get("cleaned_comment", "")
-                for review in cleaned_data["cleaned_reviews"]
-                if review.get("cleaned_comment", "").strip()  # Only non-empty reviews
+                review.get("cleaned_comment", "").strip()
+                for review in cleaned_data.get(
+                    "cleaned_reviews", []
+                )
+                if review.get(
+                    "cleaned_comment", ""
+                ).strip()
             ]
-            
-            if not cleaned_data.get("cleaned_reviews"):
-                st.error("No valid reviews found after cleaning. Please try a different product.")
+
+            if not cleaned_reviews:
+
+                st.error(
+                    "No valid reviews were found "
+                    "after cleaning."
+                )
                 return
-            
-            # Display product information
+
+            # Product information
             st.markdown("---")
             st.markdown("## 📱 Product Information")
-            
-            # Product details card
-            st.markdown(f'''
-            <div class="product-card" style="background-color: black; color: white; padding: 10px; border-radius: 8px; text-align: center;">
-                <h3>🎯 {cleaned_data.get("product", "Unknown Product")}</h3>
-            </div>
-            ''', unsafe_allow_html=True)
-            
+
+            product_name = html.escape(
+                str(
+                    cleaned_data.get(
+                        "product",
+                        product_query,
+                    )
+                )
+            )
+
+            st.markdown(
+                f"""
+                <div class="product-card">
+                    <h3>🎯 {product_name}</h3>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
             # Metrics
-            col1, col2, col3, col4 = st.columns(4)
-            
+            col1, col2, col3 = st.columns(3)
+
             with col1:
-                st.markdown("<div style='text-align: center;'>", unsafe_allow_html=True)
                 st.metric(
                     "⭐ Overall Rating",
-                    f"{cleaned_data.get('overall_rating', 'N/A')}",
-                    help="Average rating of the product"
+                    cleaned_data.get(
+                        "overall_rating",
+                        "N/A",
+                    ),
                 )
-                st.markdown("</div>", unsafe_allow_html=True)
-            
+
             with col2:
-                st.markdown("<div style='text-align: center;'>", unsafe_allow_html=True)
                 st.metric(
                     "📊 Total Ratings",
-                    f"{cleaned_data.get('total_ratings_count', 'N/A'):,}",
-                    help="Total number of ratings"
+                    cleaned_data.get(
+                        "total_ratings_count",
+                        "N/A",
+                    ),
                 )
-                st.markdown("</div>", unsafe_allow_html=True)
-            
+
             with col3:
-                st.markdown("<div style='text-align: center;'>", unsafe_allow_html=True)
                 st.metric(
-                    "📝 Initial Reviews",
-                    f"{cleaned_data.get('total_initial_review_count', 'N/A')}",
-                    help="Number of reviews scraped"
+                    "📝 Reviews Scraped",
+                    cleaned_data.get(
+                        "total_initial_review_count",
+                        len(cleaned_reviews),
+                    ),
                 )
-                st.markdown("</div>", unsafe_allow_html=True)
-            
-            # with col4:
-            #     st.metric(
-            #         "✅ Final Reviews",
-            #         f"{cleaned_data.get('total_final_review_count', len(cleaned_reviews))}",
-            #         help="Number of reviews after cleaning"
-                
-            
+
             # Step 3: Generate summary
-            with st.spinner("🤖 Generating AI summary..."):
-                list_of_combined_reviews_by_block = block_reviews(
-                    cleaned_reviews, 
-                    st.session_state.tokenizer
+            with st.spinner(
+                "🤖 Generating AI summary..."
+            ):
+
+                review_blocks = block_reviews(
+                    cleaned_reviews,
+                    st.session_state.tokenizer,
                 )
-                
+
                 final_summary = chunk_and_summarize(
-                    list_of_combined_reviews_by_block,
+                    review_blocks,
                     st.session_state.model,
                     st.session_state.tokenizer,
-                    st.session_state.device
+                    st.session_state.device,
                 )
-            
+
             # Display summary
-            # st.markdown("---")
-            # st.markdown("## 📋 AI-Generated Summary")
-            
-            # st.markdown(f'''
-            # <div class="summary-card">
-            #     <h4>🎯 Review Summary</h4>
-            #     <p style="font-size: 1.1rem;background-color: black; color: white; line-height: 1.6; margin-top: 1rem;">
-            #         {final_summary}
-            #     </p>
-            # </div>
-            # ''', unsafe_allow_html=True)
             st.markdown("---")
             st.markdown(
                 f"""
-                <div class="summary-card" style="background-color: black; color: white; padding: 15px; border-radius: 8px;">
+                <div class="summary-card">
                     <h2>📋 AI-Generated Summary</h2>
                     <h4>🎯 Review Summary</h4>
-                    <p style="font-size: 1.1rem; line-height: 1.6; margin-top: 1rem;">
-                        {final_summary}
-                    </p>
+                    <p>{html.escape(final_summary)}</p>
                 </div>
                 """,
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
 
-            
-            
             # Additional information
-            with st.expander("📊 View Additional Details"):
-                st.json({
-                    "product": cleaned_data.get("product", "Unknown"),
-                    "total_initial_review_count": cleaned_data.get("total_initial_review_count", 0),
-                    # "total_final_review_count": cleaned_data.get("total_final_review_count", len(cleaned_reviews)),
-                    "overall_rating": cleaned_data.get("overall_rating", 0),
-                    "total_ratings_count": cleaned_data.get("total_ratings_count", 0),
-                    "summary_length": len(final_summary.split()),
-                    "chunks_processed": len(list_of_combined_reviews_by_block)
-                })
-                
-            st.success("✅ Analysis completed successfully!")
-            
-        except Exception as e:
-            st.error(f"An error occurred: {str(e)}")
-            st.error("Please check your internet connection and try again.")
+            with st.expander(
+                "📊 View Additional Details"
+            ):
+
+                st.json(
+                    {
+                        "product": cleaned_data.get(
+                            "product",
+                            "Unknown",
+                        ),
+                        "total_initial_review_count":
+                            cleaned_data.get(
+                                "total_initial_review_count",
+                                0,
+                            ),
+                        "overall_rating":
+                            cleaned_data.get(
+                                "overall_rating",
+                                0,
+                            ),
+                        "total_ratings_count":
+                            cleaned_data.get(
+                                "total_ratings_count",
+                                0,
+                            ),
+                        "summary_length":
+                            len(final_summary.split()),
+                        "chunks_processed":
+                            len(review_blocks),
+                    }
+                )
+
+            st.success(
+                "✅ Analysis completed successfully!"
+            )
+
+        except Exception as error:
+
+            st.error(
+                f"An error occurred: {error}"
+            )
+
+            st.info(
+                "Please check the app logs and "
+                "try again."
+            )
+
+
+# --------------------------------------------------
+# RUN APP
+# --------------------------------------------------
 
 if __name__ == "__main__":
     main()
